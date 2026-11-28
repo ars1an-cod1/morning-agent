@@ -124,18 +124,25 @@ Subject: ${subject}
 Body:
 ${body}`;
 
-  const res = UrlFetchApp.fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "post",
-    contentType: "application/json",
-    headers: { Authorization: "Bearer " + getSecret("GROQ_API_KEY") },
-    payload: JSON.stringify({
-      model: MODEL,
-      temperature: 0,
-      response_format: { type: "json_object" },
-      messages: [{ role: "user", content: prompt }],
-    }),
-    muteHttpExceptions: true,
-  });
+  let res;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    res = UrlFetchApp.fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "post",
+      contentType: "application/json",
+      headers: { Authorization: "Bearer " + getSecret("GROQ_API_KEY") },
+      payload: JSON.stringify({
+        model: MODEL,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [{ role: "user", content: prompt }],
+      }),
+      muteHttpExceptions: true,
+    });
+    if (res.getResponseCode() !== 429) break;
+    // 429 = Groq free-tier limit (tokens per minute). Wait as long as Groq asks, then try again.
+    const wait = Number(res.getHeaders()["retry-after"] || res.getHeaders()["Retry-After"] || 20);
+    Utilities.sleep(Math.min(Math.max(wait, 5), 60) * 1000);
+  }
   if (res.getResponseCode() !== 200) {
     console.error("Groq error " + res.getResponseCode());
     return null; // try nothing now; the email is still labelled, so no repeat spam
@@ -207,24 +214,38 @@ function rememberJobs(newJobs) {
 
 // ---------- Run ONCE by hand: fills the internship memory from the last 30 days of job alerts ----------
 function backfillJobs() {
+  // Can be run several times: it remembers which emails are done and continues from there.
+  const props = PropertiesService.getScriptProperties();
+  const done = new Set(JSON.parse(props.getProperty("BACKFILL_DONE") || "[]"));
   const started = Date.now();
-  const threads = GmailApp.search("from:(jobalerts-noreply@linkedin.com OR jobs-noreply@linkedin.com) newer_than:30d", 0, 60);
-  let emails = 0, kept = 0;
-  for (const thread of threads) {
-    if (Date.now() - started > 5 * 60 * 1000) break; // Apps Script stops at 6 minutes
-    for (const msg of thread.getMessages()) {
-      if (msg.getDate().getTime() < Date.now() - 30 * 86400000) continue;
-      const result = classify(msg.getFrom(), msg.getSubject() || "", msg.getPlainBody().slice(0, JOB_BODY_CHARS), true);
-      emails++;
-      if (result && result.category === "job") {
-        const jobs = cleanJobs(result.jobs, msg.getDate());
-        kept += jobs.length;
-        rememberJobs(jobs);
-      }
-      Utilities.sleep(2500); // stay under Groq's free requests-per-minute limit
+  const threads = GmailApp.search("from:(jobalerts-noreply@linkedin.com OR jobs-noreply@linkedin.com) newer_than:30d", 0, 80);
+  const todo = [];
+  for (const thread of threads)
+    for (const msg of thread.getMessages())
+      if (!done.has(msg.getId()) && msg.getDate().getTime() >= Date.now() - 30 * 86400000) todo.push(msg);
+
+  let emails = 0, kept = 0, failed = 0;
+  for (const msg of todo) {
+    if (Date.now() - started > 4.5 * 60 * 1000) break; // Apps Script stops at 6 minutes
+    const result = classify(msg.getFrom(), msg.getSubject() || "", msg.getPlainBody().slice(0, JOB_BODY_CHARS), true);
+    if (!result) { // Groq still says no: probably the daily limit, so stop and try again later
+      if (++failed >= 2) break;
+      continue;
     }
+    emails++;
+    done.add(msg.getId());
+    if (result.category === "job") {
+      const jobs = cleanJobs(result.jobs, msg.getDate());
+      kept += jobs.length;
+      rememberJobs(jobs);
+    }
+    Utilities.sleep(20000); // free tier: about 3 of these big requests per minute
   }
-  sendTelegram(`🗂 Son 30 günün iş ilanı e-postaları tarandı: ${emails} e-posta, profiline uyan ${kept} staj kaydedildi. Bota "son 1 ayın stajlarını göster" diyebilirsin.`);
+  props.setProperty("BACKFILL_DONE", JSON.stringify([...done].slice(-300)));
+  const left = todo.length - emails;
+  sendTelegram(left > 0
+    ? `🗂 Tarama: ${emails} e-posta bitti, ${kept} staj kaydedildi. ${left} e-posta kaldı: backfillJobs'u tekrar çalıştır${failed ? " (Groq limiti doldu, biraz bekleyip)" : ""}.`
+    : `🗂 Son 30 gün tamam: ${emails} e-posta tarandı, ${kept} staj kaydedildi. Bota "son 1 ayın stajlarını göster" diyebilirsin.`);
 }
 
 // ---------- Helpers ----------
