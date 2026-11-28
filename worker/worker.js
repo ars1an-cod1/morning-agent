@@ -33,7 +33,11 @@ plain text (no Markdown tables, no ** bold). Emojis are fine but don't overdo th
 You have tools for the current date/time, Riga weather, his RTU classes, his assignment deadlines
 and today's important emails / job alerts. Use them whenever the answer depends on them
 (e.g. "yarın dersim var mı?", "bu hafta neyi teslim etmeliyim?", "şemsiye lazım mı?", "önemli mail var mı?").
-Never invent classes, deadlines or emails: only use what the tools return. If a tool has no data, say so.`;
+For internship questions ("son 1 ayın stajları", "yabancıların girebildiği internler") use get_internships:
+it returns internships from his LinkedIn job alerts that were already filtered for his fields and for
+foreigners (English working language, no EU-citizenship or local-language requirement).
+List them as "Title – Company, City (date)" with the link. If he asks for a city or field, filter the list yourself.
+Never invent classes, deadlines, emails or jobs: only use what the tools return. If a tool has no data, say so.`;
 
 const HELP = `Merhaba! 👋
 • Bana istediğini yaz, cevap vereyim. Derslerini, deadline'larını, havayı ve önemli e-postalarını sorabilirsin.
@@ -149,6 +153,9 @@ const TOOLS = [
     days: { type: "integer", description: "Look this many days ahead (default 14)" },
   }),
   tool("get_important_emails", "Today's important emails and job alerts (already filtered: no ads or receipts).", {}),
+  tool("get_internships", "Internships from his job alerts in the last N days that fit his profile and are open to foreigners.", {
+    days: { type: "integer", description: "Look back this many days (default 30, max 60)" },
+  }),
 ];
 
 function tool(name, description, properties) {
@@ -205,6 +212,7 @@ async function runTool(env, name, args) {
     if (name === "get_classes") return await getClasses(env, args.day_offset || 0, args.days || 1);
     if (name === "get_deadlines") return await getDeadlines(env, args.days || 14);
     if (name === "get_important_emails") return await getEmails(env);
+    if (name === "get_internships") return await getInternships(env, Math.min(args.days || 30, 60));
     return { error: `unknown tool ${name}` };
   } catch (e) {
     return { error: String(e) };
@@ -274,6 +282,14 @@ async function getEmails(env) {
   } catch {
     return { note: "Gmail did not return a list (update the Apps Script Web App to the new version)." };
   }
+}
+
+async function getInternships(env, days) {
+  if (!env.GMAIL_WEBAPP_URL || !env.GMAIL_KEY) return { note: "Gmail is not connected." };
+  const r = await fetch(`${env.GMAIL_WEBAPP_URL}?key=${encodeURIComponent(env.GMAIL_KEY)}&mode=jobs&days=${days}`);
+  const data = safeJson(await r.text());
+  if (!data || !Array.isArray(data.jobs)) return { note: "No internship list yet (update the Apps Script Web App and run backfillJobs once)." };
+  return { ...data, jobs: data.jobs.slice(0, 25) }; // keep the answer short
 }
 
 function safeJson(s) {
