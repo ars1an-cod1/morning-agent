@@ -22,17 +22,19 @@ const BODY_CHARS = 1500; // only the start of an email is sent to Groq
 const MY_PROFILE = `Computer Systems student at Riga Technical University (2nd of 3 years). Non-EU student living in Riga.
 Skills: Python, SQL, some C, Java, Rust; builds AI agents with LLM APIs, learning data/lakehouse engineering.
 WANTED: INTERNSHIPS only (also "working student" / "trainee"). Skip junior, mid and senior full-time jobs.
-Fields:
+Fields (keep these):
 - LLM / AI engineering (AI agents, LLM apps, applied ML, AI automation)
 - Data engineering (pipelines, ETL, lakehouse, Spark, analytics engineering)
 - Platform / cloud / DevOps engineering (infrastructure, Kubernetes, CI/CD, SRE)
-NOT wanted: QA/testing, manual testing, sales, marketing, support, design, pure frontend, non-tech roles.
+- ALSO general IT / software internships with a broad English title, e.g. "IT Internship", "Software Engineering Intern",
+  "Tech Internship", "Technology Internship" (often one post with several tracks inside). Keep these too.
+NOT wanted: QA/testing only, sales, marketing, support, HR/recruiting, finance/regulatory reporting, design, non-tech roles.
 OPEN TO FOREIGNERS: he is not an EU citizen and does not speak Latvian or German.
 Keep a role only if English is the working language and nothing says it needs EU citizenship,
 an existing EU work permit or a local language. A mention of international candidates or visa sponsorship is a plus.
 Treat a job title written in Latvian or German (e.g. "prakse", "praktikants", "specialists", "Praktikum",
 "Werkstudent", "Entwickler", "(m/w/d)") as requiring the local language, unless the email says English is enough.
-Locations: Berlin/Germany and Riga/Latvia first, also Estonia, Lithuania, Izmir (Türkiye) or remote.`;
+Locations: Riga/Latvia is the TOP priority, then Berlin/Germany, also Estonia, Lithuania, Izmir (Türkiye) or remote.`;
 const JOB_BODY_CHARS = 6000; // job alert emails list several roles, so read more of them
 const JOBS_KEEP_DAYS = 60; // kept internships are remembered this long (for "last month" questions)
 
@@ -60,7 +62,8 @@ function checkNewEmails() {
     if (result && result.category !== "skip") {
       const icon = result.category === "job" ? "💼" : "📧";
       const jobs = cleanJobs(result.jobs, msg.getDate());
-      const jobLines = jobs.map((j) => `• ${j.title} – ${j.company}, ${j.city}${j.url ? "\n  " + j.url : ""}`).join("\n");
+      jobs.sort((a, b) => rank(a) - rank(b));
+      const jobLines = jobs.map((j) => (rank(j) === 0 ? "📍" : "") + `• ${j.title} – ${j.company}, ${j.city}${j.url ? "\n  " + j.url : ""}`).join("\n");
       sendTelegram(`${icon} ${shortName(from)}\n${subject}\n\n${result.summary}${jobLines ? "\n\n" + jobLines : ""}`);
       rememberForDigest(`${icon} ${shortName(from)}: ${result.summary}`);
       rememberJobs(jobs);
@@ -91,7 +94,7 @@ function doGet(e) {
     // For the chat agent: internships kept in the last N days (default 30)
     const days = Number(e.parameter.days) || 30;
     const since = Date.now() - days * 86400000;
-    const jobs = loadJobs().filter((j) => j.date >= since).sort((a, b) => b.date - a.date);
+    const jobs = loadJobs().filter((j) => j.date >= since).sort((a, b) => rank(a) - rank(b) || b.date - a.date);
     return ContentService.createTextOutput(JSON.stringify({ days, count: jobs.length, jobs: jobs.map(publicJob) }))
       .setMimeType(ContentService.MimeType.JSON);
   }
@@ -172,6 +175,12 @@ function cleanJobs(jobs, date) {
     });
 }
 
+// Riga first, then Berlin, then the rest; newest first inside each group
+function rank(j) {
+  const c = (j.city || "").toLowerCase();
+  return c.includes("riga") || c.includes("rīga") ? 0 : c.includes("berlin") ? 1 : 2;
+}
+
 function publicJob(j) {
   return { ...j, date: Utilities.formatDate(new Date(j.date), "Europe/Riga", "dd.MM.yyyy") };
 }
@@ -246,6 +255,11 @@ function backfillJobs() {
   sendTelegram(left > 0
     ? `🗂 Tarama: ${emails} e-posta bitti, ${kept} staj kaydedildi. ${left} e-posta kaldı: backfillJobs'u tekrar çalıştır${failed ? " (Groq limiti doldu, biraz bekleyip)" : ""}.`
     : `🗂 Son 30 gün tamam: ${emails} e-posta tarandı, ${kept} staj kaydedildi. Bota "son 1 ayın stajlarını göster" diyebilirsin.`);
+}
+
+// Run by hand after changing MY_PROFILE: the next backfillJobs() reads the last 30 days again with the new rules
+function resetBackfill() {
+  PropertiesService.getScriptProperties().deleteProperty("BACKFILL_DONE");
 }
 
 // ---------- Helpers ----------
