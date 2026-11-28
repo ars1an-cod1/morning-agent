@@ -19,17 +19,22 @@ const MAX_EMAILS_PER_RUN = 15;
 const BODY_CHARS = 1500; // only the start of an email is sent to Groq
 
 // What counts as a good internship for me (used for LinkedIn job alerts)
-const MY_PROFILE = `Computer Systems student at Riga Technical University (2nd of 3 years).
+const MY_PROFILE = `Computer Systems student at Riga Technical University (2nd of 3 years). Non-EU student living in Riga.
 Skills: Python, SQL, some C, Java, Rust; builds AI agents with LLM APIs, learning data/lakehouse engineering.
-WANTED roles (internship, working student or junior):
+WANTED: INTERNSHIPS only (also "working student" / "trainee"). Skip junior, mid and senior full-time jobs.
+Fields:
 - LLM / AI engineering (AI agents, LLM apps, applied ML, AI automation)
 - Data engineering (pipelines, ETL, lakehouse, Spark, analytics engineering)
 - Platform / cloud / DevOps engineering (infrastructure, Kubernetes, CI/CD, SRE)
 NOT wanted: QA/testing, manual testing, sales, marketing, support, design, pure frontend, non-tech roles.
-LANGUAGE: he does not speak Latvian or German. Only keep roles where English is the working language.
+OPEN TO FOREIGNERS: he is not an EU citizen and does not speak Latvian or German.
+Keep a role only if English is the working language and nothing says it needs EU citizenship,
+an existing EU work permit or a local language. A mention of international candidates or visa sponsorship is a plus.
 Treat a job title written in Latvian or German (e.g. "prakse", "praktikants", "specialists", "Praktikum",
 "Werkstudent", "Entwickler", "(m/w/d)") as requiring the local language, unless the email says English is enough.
 Locations: Berlin/Germany and Riga/Latvia first, also Estonia, Lithuania, Izmir (Türkiye) or remote.`;
+const JOB_BODY_CHARS = 6000; // job alert emails list several roles, so read more of them
+const JOBS_KEEP_DAYS = 60; // kept internships are remembered this long (for "last month" questions)
 
 // Obvious noise, skipped without asking the AI (saves Groq requests)
 const SKIP_SENDERS = /(no-?reply|noreply|notifications?|newsletter|news|marketing|promo|billing|invoice|receipts?|orders?|payments?|support|info)@/i;
@@ -49,14 +54,16 @@ function checkNewEmails() {
 
     let result = null;
     if (isJobSender || !(SKIP_SENDERS.test(from) || SKIP_WORDS.test(subject))) {
-      result = classify(from, subject, msg.getPlainBody().slice(0, BODY_CHARS), isJobSender);
+      result = classify(from, subject, msg.getPlainBody().slice(0, isJobSender ? JOB_BODY_CHARS : BODY_CHARS), isJobSender);
     }
 
     if (result && result.category !== "skip") {
       const icon = result.category === "job" ? "💼" : "📧";
-      const text = `${icon} ${shortName(from)}\n${subject}\n\n${result.summary}`;
-      sendTelegram(text);
+      const jobs = cleanJobs(result.jobs, msg.getDate());
+      const jobLines = jobs.map((j) => `• ${j.title} – ${j.company}, ${j.city}${j.url ? "\n  " + j.url : ""}`).join("\n");
+      sendTelegram(`${icon} ${shortName(from)}\n${subject}\n\n${result.summary}${jobLines ? "\n\n" + jobLines : ""}`);
       rememberForDigest(`${icon} ${shortName(from)}: ${result.summary}`);
+      rememberJobs(jobs);
     }
     thread.addLabel(label); // never check this email again (it stays unread for you)
   }
@@ -80,6 +87,14 @@ function doGet(e) {
     return ContentService.createTextOutput("forbidden");
   }
   const items = JSON.parse(PropertiesService.getScriptProperties().getProperty("DIGEST") || "[]");
+  if (e.parameter.mode === "jobs") {
+    // For the chat agent: internships kept in the last N days (default 30)
+    const days = Number(e.parameter.days) || 30;
+    const since = Date.now() - days * 86400000;
+    const jobs = loadJobs().filter((j) => j.date >= since).sort((a, b) => b.date - a.date);
+    return ContentService.createTextOutput(JSON.stringify({ days, count: jobs.length, jobs: jobs.map(publicJob) }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
   if (e.parameter.mode === "list") {
     // For the chat agent: just return today's important emails, send nothing
     return ContentService.createTextOutput(JSON.stringify({ emails: items })).setMimeType(ContentService.MimeType.JSON);
@@ -100,8 +115,9 @@ function classify(from, subject, body, isJobSender) {
 - "person": written by a real person to him (professor, classmate, friend, family, a recruiter writing personally)
 - "job": about jobs or internships: interview invitations, application updates, recruiter messages, job alerts
 - "skip": everything else (payments, receipts, ads, newsletters, automatic notifications, security codes)
-${isJobSender ? `This is a job alert or ATS email. Keep ONLY the roles that match his WANTED roles AND have English as the working language (see his profile). Ignore all other roles in the email; if none are left, use "skip". Application updates and interview invitations from companies are always "job".\nHis profile: ${MY_PROFILE}` : ""}
-Reply ONLY with JSON: {"category": "person|job|skip", "summary": "1-2 short sentences in Turkish: who wants what, or the kept roles as 'Role – Company, City'"}
+${isJobSender ? `This is a job alert or ATS email. Keep ONLY internships that match his WANTED fields AND are open to foreigners as described in his profile. Ignore all other roles in the email; if none are left, use "skip". Application updates and interview invitations from companies are always "job".\nHis profile: ${MY_PROFILE}` : ""}
+Reply ONLY with JSON: {"category": "person|job|skip", "summary": "1-2 short sentences in Turkish: who wants what, or what kind of internships were kept", "jobs": [{"title": "...", "company": "...", "city": "...", "url": "the job link from the email if there is one", "why": "max 10 words in Turkish: why it fits"}]}
+"jobs" lists only the kept internships (empty for other emails).
 
 From: ${from}
 Subject: ${subject}
@@ -129,6 +145,86 @@ ${body}`;
   } catch (e) {
     return null;
   }
+}
+
+// ---------- Internship memory (for "show me internships from the last month") ----------
+function cleanJobs(jobs, date) {
+  if (!Array.isArray(jobs)) return [];
+  return jobs
+    .filter((j) => j && j.title)
+    .map((j) => {
+      const id = String(j.url || "").match(/jobs\/view\/(\d+)/); // shorten LinkedIn tracking links
+      return {
+        title: String(j.title).slice(0, 120),
+        company: String(j.company || "").slice(0, 60),
+        city: String(j.city || "").slice(0, 40),
+        url: id ? `https://www.linkedin.com/jobs/view/${id[1]}` : String(j.url || "").slice(0, 200),
+        why: String(j.why || "").slice(0, 80),
+        date: date ? date.getTime() : Date.now(),
+      };
+    });
+}
+
+function publicJob(j) {
+  return { ...j, date: Utilities.formatDate(new Date(j.date), "Europe/Riga", "dd.MM.yyyy") };
+}
+
+// Script Properties hold max 9 KB per value, so the list is stored in several chunks
+function loadJobs() {
+  const props = PropertiesService.getScriptProperties();
+  const n = Number(props.getProperty("JOBS_CHUNKS") || 0);
+  let text = "";
+  for (let i = 0; i < n; i++) text += props.getProperty("JOBS_" + i) || "";
+  try {
+    return text ? JSON.parse(text) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function saveJobs(jobs) {
+  const props = PropertiesService.getScriptProperties();
+  const text = JSON.stringify(jobs);
+  const size = 8000;
+  const chunks = Math.ceil(text.length / size);
+  const values = { JOBS_CHUNKS: String(chunks) };
+  for (let i = 0; i < chunks; i++) values["JOBS_" + i] = text.slice(i * size, (i + 1) * size);
+  props.setProperties(values);
+  const old = Number(props.getProperty("JOBS_CHUNKS_OLD") || 0);
+  for (let i = chunks; i < old; i++) props.deleteProperty("JOBS_" + i);
+  props.setProperty("JOBS_CHUNKS_OLD", String(chunks));
+}
+
+function rememberJobs(newJobs) {
+  if (!newJobs.length) return;
+  const since = Date.now() - JOBS_KEEP_DAYS * 86400000;
+  const all = loadJobs().filter((j) => j.date >= since);
+  const key = (j) => (j.title + "|" + j.company).toLowerCase();
+  const seen = new Set(all.map(key));
+  for (const j of newJobs) if (!seen.has(key(j))) { all.push(j); seen.add(key(j)); }
+  saveJobs(all.slice(-200));
+}
+
+// ---------- Run ONCE by hand: fills the internship memory from the last 30 days of job alerts ----------
+function backfillJobs() {
+  const started = Date.now();
+  const threads = GmailApp.search("from:(jobalerts-noreply@linkedin.com OR jobs-noreply@linkedin.com) newer_than:30d", 0, 60);
+  let emails = 0, kept = 0;
+  for (const thread of threads) {
+    if (Date.now() - started > 5 * 60 * 1000) break; // Apps Script stops at 6 minutes
+    for (const msg of thread.getMessages()) {
+      if (msg.getDate().getTime() < Date.now() - 30 * 86400000) continue;
+      const result = classify(msg.getFrom(), msg.getSubject() || "", msg.getPlainBody().slice(0, JOB_BODY_CHARS), true);
+      emails++;
+      if (result && result.category === "job") {
+        const jobs = cleanJobs(result.jobs, msg.getDate());
+        kept += jobs.length;
+        rememberJobs(jobs);
+      }
+      Utilities.sleep(2500); // stay under Groq's free requests-per-minute limit
+    }
+  }
+  sendTelegram(`🗂 Son 30 günün iş ilanı e-postaları tarandı: ${emails} e-posta, profiline uyan ${kept} staj kaydedildi. Bota "son 1 ayın stajlarını göster" diyebilirsin.`);
 }
 
 // ---------- Helpers ----------
