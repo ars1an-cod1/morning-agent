@@ -257,6 +257,26 @@ function backfillJobs() {
     : `🗂 Son 30 gün tamam: ${emails} e-posta tarandı, ${kept} staj kaydedildi. Bota "son 1 ayın stajlarını göster" diyebilirsin.`);
 }
 
+// Run by hand to test the filter without waiting for a real alert email (nothing is saved)
+function testJobFilter() {
+  const fake = `Your job alert for intern in Riga
+IT Internship - Swisscom DevOps Center Riga - Riga (Hybrid). International team, English. Tracks: data platform automation with Python, Kubernetes, Elastic.
+https://www.linkedin.com/comm/jobs/view/1111111111
+Regulatory Reporting Internship - Luminor Group - Riga (Hybrid). Banking reports, Excel.
+https://www.linkedin.com/comm/jobs/view/2222222222
+Praktikants/-e personāla atlases projektos - Tet.lv - Riga
+https://www.linkedin.com/comm/jobs/view/3333333333
+Data Engineering Intern - Zalando - Berlin. English-speaking team, visa support.
+https://www.linkedin.com/comm/jobs/view/4444444444
+Werkstudent DevOps (m/w/d) - Siemens - Berlin. Sehr gute Deutschkenntnisse.
+https://www.linkedin.com/comm/jobs/view/5555555555`;
+  const r = classify("LinkedIn Job Alerts <jobalerts-noreply@linkedin.com>", "intern in Riga", fake, true);
+  if (!r) return sendTelegram("🧪 Test: Groq cevap vermedi (limit?). Bir dakika sonra tekrar dene.");
+  const jobs = cleanJobs(r.jobs, new Date()).sort((a, b) => rank(a) - rank(b));
+  sendTelegram("🧪 Filtre testi (5 sahte ilan, beklenen: Swisscom + Zalando)\n\n" +
+    (jobs.map((j) => (rank(j) === 0 ? "📍" : "") + `• ${j.title} – ${j.company}, ${j.city}\n  ${j.why}`).join("\n") || "hiçbiri geçmedi"));
+}
+
 // Run by hand after changing MY_PROFILE: the next backfillJobs() reads the last 30 days again with the new rules
 function resetBackfill() {
   PropertiesService.getScriptProperties().deleteProperty("BACKFILL_DONE");
